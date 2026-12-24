@@ -254,7 +254,7 @@ async fn a_damaged_object_reports_an_error_and_a_missing_one_not_found() {
 
 // ---- key generations ------------------------------------------------------------------------------------------
 
-use walgit_store::sealed::{KeySet, name_secret};
+use walgit_store::keys::KeySet;
 
 const K1: [u8; 32] = [0x11; 32];
 const K2: [u8; 32] = [0x22; 32];
@@ -289,7 +289,6 @@ async fn older_generations_still_open_and_new_writes_use_the_newest() {
     let old = store_with(&backing, &format!("1:{}", hexs(&K1)));
     old.put("first", PutBody::Bytes(Bytes::from(data(CHUNK + 5))), Default::default()).await.unwrap();
     let both = store_with(&backing, &format!("1:{},2:{}", hexs(&K1), hexs(&K2)));
-    assert_eq!(both.current_generation(), 2);
     let both_dyn: DynStore = Arc::new(both.clone());
     assert_eq!(all(&both_dyn, "first").await, data(CHUNK + 5), "an object sealed under generation 1 must still open");
     assert_eq!(range(&both_dyn, "first", CHUNK as u64 - 2..CHUNK as u64 + 3).await, &data(CHUNK + 5)[CHUNK - 2..CHUNK + 3]);
@@ -303,35 +302,31 @@ async fn older_generations_still_open_and_new_writes_use_the_newest() {
 }
 
 #[tokio::test]
-async fn reseal_moves_objects_to_the_current_generation_so_the_old_key_can_go() {
+async fn reseal_moves_objects_to_the_current_generation() {
     let backing: DynStore = Arc::new(MemoryStore::new());
     let v1 = store_with(&backing, &format!("1:{}", hexs(&K1)));
-    for k in ["repos/a/wal/one.pack", "repos/a/manifest.pb", "x"] {
+    let keys = ["repos/a/wal/one.pack", "repos/a/manifest.pb", "x"];
+    for k in keys {
         v1.put_bytes(k, Bytes::from(data(70_000)), PutMode::Overwrite).await.unwrap();
+        assert_eq!(v1.key_version_of(k).await.unwrap(), Some(1));
     }
     let both = store_with(&backing, &format!("1:{},2:{}", hexs(&K1), hexs(&K2)));
-    // a retired generation 1 still needs the *name* secret, which is derived, so keep only that
-    let v2_only = store_with(&backing, &format!("2:{},names:{}", hexs(&K2), hex::encode(name_secret(&K1))));
-    let v2_dyn: DynStore = Arc::new(v2_only.clone());
-    assert!(
-        v2_dyn.get("x", GetOptions::default()).await.unwrap().bytes().await.is_err(),
-        "before resealing, a store without generation 1 must refuse its objects, with an error"
-    );
-    for k in ["repos/a/wal/one.pack", "repos/a/manifest.pb", "x"] {
+    for k in keys {
         assert!(both.reseal(k).await.unwrap(), "{k} should have been rewritten");
         assert!(!both.reseal(k).await.unwrap(), "{k} is already current");
         assert_eq!(both.key_version_of(k).await.unwrap(), Some(2));
     }
     assert!(!both.reseal("absent").await.unwrap());
-    for k in ["repos/a/wal/one.pack", "repos/a/manifest.pb", "x"] {
-        assert_eq!(all(&v2_dyn, k).await, data(70_000), "{k} must open with generation 2 alone");
+    let d: DynStore = Arc::new(both);
+    for k in keys {
+        assert_eq!(all(&d, k).await, data(70_000), "{k} must still open");
     }
     let mut listed = Vec::new();
-    let mut l = v2_dyn.list("", None);
+    let mut l = d.list("", None);
     while let Some(m) = l.next().await {
         listed.push(m.unwrap().key);
     }
-    assert_eq!(listed, ["repos/a/manifest.pb", "repos/a/wal/one.pack", "x"], "names survive retiring generation 1");
+    assert_eq!(listed, ["repos/a/manifest.pb", "repos/a/wal/one.pack", "x"], "names are untouched by resealing");
 }
 
 #[tokio::test]
@@ -356,11 +351,11 @@ async fn reseal_loses_to_a_concurrent_writer_instead_of_overwriting_it() {
 #[tokio::test]
 async fn an_unconfigured_generation_is_a_clear_error() {
     let backing: DynStore = Arc::new(MemoryStore::new());
-    let v2 = store_with(&backing, &format!("2:{}", hexs(&K2)));
-    v2.put_bytes("o", Bytes::from_static(b"x"), PutMode::Overwrite).await.unwrap();
-    let v3 = store_with(&backing, &format!("3:{},names:{}", hexs(&[0x33; 32]), hex::encode(name_secret(&K2))));
-    let d: DynStore = Arc::new(v3);
-    let r = d.get("o", GetOptions::default()).await.unwrap().bytes().await;
+    let writer = store_with(&backing, &format!("1:{},2:{}", hexs(&K1), hexs(&K2)));
+    writer.put_bytes("o", Bytes::from_static(b"x"), PutMode::Overwrite).await.unwrap();
+    // same lowest generation (so the same names), but generation 2 is not configured
+    let reader: DynStore = Arc::new(store_with(&backing, &format!("1:{},3:{}", hexs(&K1), hexs(&[0x33; 32]))));
+    let r = reader.get("o", GetOptions::default()).await.unwrap().bytes().await;
     let msg = format!("{:#}", r.unwrap_err());
     assert!(msg.contains("generation 2") && msg.contains("not configured"), "{msg}");
 }
@@ -397,11 +392,63 @@ fn key_sets_parse_and_reject_nonsense() {
     let k = hexs(&K1);
     assert_eq!(KeySet::parse(&k).unwrap().generations.keys().copied().collect::<Vec<_>>(), [1]);
     assert_eq!(KeySet::parse(&format!(" 1:{k} , 7:{k} ")).unwrap().generations.keys().copied().collect::<Vec<_>>(), [1, 7]);
-    assert!(KeySet::parse(&format!("1:{k},names:{}", hex::encode([0u8; 64]))).unwrap().names.is_some());
     for bad in [
         "".to_string(), "zz".to_string(), "00".repeat(31), format!("0:{k}"), format!("1:{k},1:{k}"), format!("x:{k}"),
-        format!("1:{}", "00".repeat(31)), format!("1:{k},names:{}", "00".repeat(32)), format!("1:{k},oops"),
+        format!("1:{}", "00".repeat(31)), format!("1:{k},names:{}", "00".repeat(64)), format!("1:{k},oops"),
     ] {
         assert!(KeySet::parse(&bad).is_err(), "{bad:?} should be rejected");
+    }
+}
+
+// ---- interop with the host key service (unkernel-rs keysvc.rs) -------------------------------------------------
+
+mod interop {
+    use data_encoding::BASE64;
+    use walgit_store::keys::{KeyProvider, KeySet, LocalKeys};
+
+    fn b64(s: &str) -> Vec<u8> {
+        BASE64.decode(s.as_bytes()).unwrap()
+    }
+
+    fn keys() -> LocalKeys {
+        let k = format!("1:{},2:{}", "11".repeat(32), "22".repeat(32));
+        LocalKeys::new("acme/app", &KeySet::parse(&k).unwrap())
+    }
+
+    // Produced by unkernel-rs's KeyService for store "acme/app" with the same two master keys.
+    const SERVICE_NAME_CT: &str = "5WydQVKceGciLltu2d4ROFH8ORM=";
+    const SERVICE_WRAPPED: &str = "AAAAApA4OjRODFILK1D/+CuD/JTi+WFrTKzjpKVdCKISo7qsQqkBF3hbVgHaFg74K8Su7HEXL62lioqWePk3iA==";
+
+    #[tokio::test]
+    async fn names_encrypted_by_the_service_match_ours_byte_for_byte() {
+        let k = keys();
+        let got = k.encrypt_names(&[(b"repos/".to_vec(), b"acme".to_vec())]).await.unwrap();
+        assert_eq!(got[0], b64(SERVICE_NAME_CT));
+        let back = k.decrypt_names(&[(b"repos/".to_vec(), b64(SERVICE_NAME_CT))]).await.unwrap();
+        assert_eq!(back, [Some(b"acme".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn a_key_wrapped_by_the_service_opens_here() {
+        let w: [u8; 64] = b64(SERVICE_WRAPPED).try_into().unwrap();
+        assert_eq!(keys().unwrap_dek(b"object-1", &w).await, [7u8; 32]);
+    }
+
+    // The key below was produced by LocalKeys::wrap(b"object-2", [9; 32]); unkernel-rs's keysvc.rs asserts that the
+    // service opens it (const WALGIT_WRAPPED there). Keep the two copies in step.
+    #[tokio::test]
+    async fn our_wrapped_key_vector_is_stable_for_the_service_test() {
+        const OURS: &str = "AAAAAmhWhxo3XyheEcuS5aWTJp1eqR8hrlErjBo6kUlr40VrsL+rJqxXu2t6OZgnA3MpBX5bnldVLWs7dQejDw==";
+        let w: [u8; 64] = b64(OURS).try_into().unwrap();
+        assert_eq!(keys().unwrap_dek(b"object-2", &w).await, [9u8; 32]);
+    }
+
+    trait Unwrap {
+        async fn unwrap_dek(&self, aad: &[u8], w: &[u8; 64]) -> [u8; 32];
+    }
+    impl Unwrap for LocalKeys {
+        async fn unwrap_dek(&self, aad: &[u8], w: &[u8; 64]) -> [u8; 32] {
+            KeyProvider::unwrap(self, aad, w).await.unwrap()
+        }
     }
 }

@@ -242,6 +242,12 @@ pub struct StoreConfig {
     /// Name of an environment variable holding a 32-byte master key (64 hex characters). When set, everything walgit
     /// writes to the bucket (object names and bodies) is encrypted with a key derived from it, client side.
     pub encryption_key_env: Option<String>,
+    /// Base URL of an HTTP key service (for example `http://169.254.169.254` inside an unkernel guest). Instead of
+    /// `encryption_key_env`: the master keys stay in the service and only per-object data keys come here, wrapped.
+    pub encryption_service: Option<String>,
+    /// The store's id towards the keys (part of every key derivation, so two stores never share keys). Used with
+    /// either `encryption_key_env` or `encryption_service`.
+    pub encryption_store: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -849,6 +855,8 @@ impl Default for StoreConfig {
             multipart_threshold: ByteSize::mib(64),
             multipart_part_size: ByteSize::mib(32),
             encryption_key_env: None,
+            encryption_service: None,
+            encryption_store: "walgit".to_string(),
         }
     }
 }

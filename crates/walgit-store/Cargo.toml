@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["gcs", "s3"]
+default = ["gcs", "s3", "keysvc"]
 gcs = ["dep:google-cloud-storage", "dep:google-cloud-gax", "dep:google-cloud-auth", "dep:reqwest"]
 s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-types", "dep:reqwest"]
+# Fetch the keys of a sealed store from an HTTP key service instead of holding master keys in this process.
+keysvc = ["dep:reqwest"]
 
 [dependencies]
 walgit-proto.workspace = true
@@ -31,6 +33,8 @@ hex.workspace = true
 sha2.workspace = true
 chacha20poly1305 = "0.10"
 aes-siv = "0.7"
+aes-gcm = "0.10"
+serde_json.workspace = true
 hkdf = "0.12"
 data-encoding = "2"
 http.workspace = true

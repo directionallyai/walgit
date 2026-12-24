@@ -22,6 +22,7 @@ pub mod fault;
 #[cfg(feature = "gcs")]
 pub mod gcs;
 pub mod memory;
+pub mod keys;
 pub mod sealed;
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -660,9 +661,17 @@ pub async fn open_store(cfg: &walgit_config::Config) -> anyhow::Result<DynStore>
         }
     };
     // Client-side encryption sits directly on the bucket, below the key prefix, so even the prefix is not visible there.
-    let inner: DynStore = match &cfg.store.encryption_key_env {
-        Some(var) => Arc::new(sealed::SealedStore::from_env(inner, var)?),
-        None => inner,
+    let inner: DynStore = match (&cfg.store.encryption_key_env, &cfg.store.encryption_service) {
+        (None, None) => inner,
+        (Some(var), None) => Arc::new(sealed::SealedStore::from_env(inner, var, &cfg.store.encryption_store)?),
+        #[cfg(feature = "keysvc")]
+        (None, Some(url)) => Arc::new(sealed::SealedStore::with_provider(
+            inner,
+            Arc::new(keys::RemoteKeys::new(url, &cfg.store.encryption_store)?),
+        )),
+        #[cfg(not(feature = "keysvc"))]
+        (None, Some(_)) => anyhow::bail!("store.encryption_service needs walgit-store's `keysvc` feature"),
+        (Some(_), Some(_)) => anyhow::bail!("set only one of store.encryption_key_env and store.encryption_service"),
     };
     if prefix.is_empty() {
         Ok(inner)
