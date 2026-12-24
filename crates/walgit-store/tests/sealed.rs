@@ -381,15 +381,15 @@ async fn the_generation_in_the_header_is_authenticated() {
 }
 
 #[tokio::test]
-async fn objects_written_before_generations_existed_read_as_generation_one() {
+async fn generation_zero_is_not_a_valid_header() {
     let backing: DynStore = Arc::new(MemoryStore::new());
     let s: DynStore = Arc::new(store_with(&backing, &hexs(&K1)));
-    s.put_bytes("o", Bytes::from_static(b"legacy"), PutMode::Overwrite).await.unwrap();
+    s.put_bytes("o", Bytes::from_static(b"x"), PutMode::Overwrite).await.unwrap();
     let k = only_raw_key(&backing).await;
     let mut raw = backing.get_bytes(&k).await.unwrap().unwrap().1.to_vec();
     raw[24..28].copy_from_slice(&[0, 0, 0, 0]);
     backing.put_bytes(&k, Bytes::from(raw), PutMode::Overwrite).await.unwrap();
-    assert_eq!(all(&s, "o").await, b"legacy");
+    assert!(s.get("o", GetOptions::default()).await.unwrap().bytes().await.is_err());
 }
 
 #[test]

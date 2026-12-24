@@ -366,8 +366,10 @@ impl SealedStore {
         let mut prefix = [0u8; PREFIX];
         prefix.copy_from_slice(&h[5..5 + PREFIX]);
         let generation = u32::from_be_bytes([h[24], h[25], h[26], h[27]]);
-        // objects written before generations existed carry zeros here: they were sealed with generation 1
-        Ok((prefix, if generation == 0 { 1 } else { generation }))
+        if generation == 0 {
+            return Err(corrupt("key generation 0"));
+        }
+        Ok((prefix, generation))
     }
 
     fn seal_bytes(&self, ekey: &str, plain: &[u8]) -> Result<Bytes> {
