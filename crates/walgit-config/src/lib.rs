@@ -239,6 +239,9 @@ pub struct StoreConfig {
     /// Objects larger than this use resumable/multipart upload.
     pub multipart_threshold: ByteSize,
     pub multipart_part_size: ByteSize,
+    /// Name of an environment variable holding a 32-byte master key (64 hex characters). When set, everything walgit
+    /// writes to the bucket (object names and bodies) is encrypted with a key derived from it, client side.
+    pub encryption_key_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -845,6 +848,7 @@ impl Default for StoreConfig {
             max_retries: 8,
             multipart_threshold: ByteSize::mib(64),
             multipart_part_size: ByteSize::mib(32),
+            encryption_key_env: None,
         }
     }
 }

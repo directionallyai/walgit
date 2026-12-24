@@ -28,6 +28,11 @@ parking_lot.workspace = true
 rand.workspace = true
 uuid.workspace = true
 hex.workspace = true
+sha2.workspace = true
+chacha20poly1305 = "0.10"
+aes-siv = "0.7"
+hkdf = "0.12"
+data-encoding = "2"
 http.workspace = true
 google-cloud-storage = { workspace = true, optional = true }
 google-cloud-gax = { workspace = true, optional = true }

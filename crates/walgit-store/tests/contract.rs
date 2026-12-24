@@ -671,6 +671,13 @@ async fn test_multipart_path(store: &DynStore, key: &str) {
 // ---- test wrappers -----------------------------------------------------
 
 #[tokio::test]
+async fn sealed_memory_contract() {
+    let backing: DynStore = Arc::new(MemoryStore::new());
+    let store: DynStore = Arc::new(walgit_store::sealed::SealedStore::new(backing, &[7u8; 32]));
+    run_contract(store, "").await;
+}
+
+#[tokio::test]
 async fn memory_contract() {
     let store: DynStore = Arc::new(MemoryStore::new());
     run_contract(store, "").await;
