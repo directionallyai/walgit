@@ -251,3 +251,157 @@ async fn a_damaged_object_reports_an_error_and_a_missing_one_not_found() {
     let r = s.get("nope", GetOptions::default()).await;
     assert!(!matches!(r, Ok(GetResult::Object { .. })));
 }
+
+// ---- key generations ------------------------------------------------------------------------------------------
+
+use walgit_store::sealed::{KeySet, name_secret};
+
+const K1: [u8; 32] = [0x11; 32];
+const K2: [u8; 32] = [0x22; 32];
+
+fn hexs(k: &[u8; 32]) -> String {
+    hex::encode(k)
+}
+
+fn store_with(backing: &DynStore, spec: &str) -> SealedStore {
+    SealedStore::with_keys(backing.clone(), &KeySet::parse(spec).unwrap())
+}
+
+async fn only_raw_key(backing: &DynStore) -> String {
+    backing.list("", None).next().await.unwrap().unwrap().key
+}
+
+#[tokio::test]
+async fn the_header_records_the_key_generation() {
+    for (spec, want) in [(format!("1:{}", hexs(&K1)), 1u32), (format!("1:{},2:{}", hexs(&K1), hexs(&K2)), 2), (hexs(&K1), 1)] {
+        let backing: DynStore = Arc::new(MemoryStore::new());
+        let s: DynStore = Arc::new(store_with(&backing, &spec));
+        s.put_bytes("a/b", Bytes::from_static(b"x"), PutMode::Overwrite).await.unwrap();
+        let raw = backing.get_bytes(&only_raw_key(&backing).await).await.unwrap().unwrap().1;
+        assert_eq!(&raw[24..28], &want.to_be_bytes(), "spec {spec}");
+        assert_eq!(&raw[..4], b"WGS1");
+    }
+}
+
+#[tokio::test]
+async fn older_generations_still_open_and_new_writes_use_the_newest() {
+    let backing: DynStore = Arc::new(MemoryStore::new());
+    let old = store_with(&backing, &format!("1:{}", hexs(&K1)));
+    old.put("first", PutBody::Bytes(Bytes::from(data(CHUNK + 5))), Default::default()).await.unwrap();
+    let both = store_with(&backing, &format!("1:{},2:{}", hexs(&K1), hexs(&K2)));
+    assert_eq!(both.current_generation(), 2);
+    let both_dyn: DynStore = Arc::new(both.clone());
+    assert_eq!(all(&both_dyn, "first").await, data(CHUNK + 5), "an object sealed under generation 1 must still open");
+    assert_eq!(range(&both_dyn, "first", CHUNK as u64 - 2..CHUNK as u64 + 3).await, &data(CHUNK + 5)[CHUNK - 2..CHUNK + 3]);
+    both_dyn.put_bytes("second", Bytes::from_static(b"new"), PutMode::Overwrite).await.unwrap();
+    assert_eq!(both.key_version_of("first").await.unwrap(), Some(1));
+    assert_eq!(both.key_version_of("second").await.unwrap(), Some(2));
+    assert_eq!(both.key_version_of("missing").await.unwrap(), None);
+    // the generation-1-only store reads its own object but not the new one
+    let old_dyn: DynStore = Arc::new(old);
+    assert!(old_dyn.get("second", GetOptions::default()).await.unwrap().bytes().await.is_err());
+}
+
+#[tokio::test]
+async fn reseal_moves_objects_to_the_current_generation_so_the_old_key_can_go() {
+    let backing: DynStore = Arc::new(MemoryStore::new());
+    let v1 = store_with(&backing, &format!("1:{}", hexs(&K1)));
+    for k in ["repos/a/wal/one.pack", "repos/a/manifest.pb", "x"] {
+        v1.put_bytes(k, Bytes::from(data(70_000)), PutMode::Overwrite).await.unwrap();
+    }
+    let both = store_with(&backing, &format!("1:{},2:{}", hexs(&K1), hexs(&K2)));
+    // a retired generation 1 still needs the *name* secret, which is derived, so keep only that
+    let v2_only = store_with(&backing, &format!("2:{},names:{}", hexs(&K2), hex::encode(name_secret(&K1))));
+    let v2_dyn: DynStore = Arc::new(v2_only.clone());
+    assert!(
+        v2_dyn.get("x", GetOptions::default()).await.unwrap().bytes().await.is_err(),
+        "before resealing, a store without generation 1 must refuse its objects, with an error"
+    );
+    for k in ["repos/a/wal/one.pack", "repos/a/manifest.pb", "x"] {
+        assert!(both.reseal(k).await.unwrap(), "{k} should have been rewritten");
+        assert!(!both.reseal(k).await.unwrap(), "{k} is already current");
+        assert_eq!(both.key_version_of(k).await.unwrap(), Some(2));
+    }
+    assert!(!both.reseal("absent").await.unwrap());
+    for k in ["repos/a/wal/one.pack", "repos/a/manifest.pb", "x"] {
+        assert_eq!(all(&v2_dyn, k).await, data(70_000), "{k} must open with generation 2 alone");
+    }
+    let mut listed = Vec::new();
+    let mut l = v2_dyn.list("", None);
+    while let Some(m) = l.next().await {
+        listed.push(m.unwrap().key);
+    }
+    assert_eq!(listed, ["repos/a/manifest.pb", "repos/a/wal/one.pack", "x"], "names survive retiring generation 1");
+}
+
+#[tokio::test]
+async fn reseal_loses_to_a_concurrent_writer_instead_of_overwriting_it() {
+    let backing: DynStore = Arc::new(MemoryStore::new());
+    let v1 = store_with(&backing, &format!("1:{}", hexs(&K1)));
+    v1.put_bytes("m", Bytes::from_static(b"old"), PutMode::Overwrite).await.unwrap();
+    let both = store_with(&backing, &format!("1:{},2:{}", hexs(&K1), hexs(&K2)));
+    let (_, plain) = {
+        let d: DynStore = Arc::new(both.clone());
+        d.get_bytes("m").await.unwrap().unwrap()
+    };
+    assert_eq!(&plain[..], b"old");
+    // someone else rewrites it first
+    let d: DynStore = Arc::new(both.clone());
+    d.put_bytes("m", Bytes::from_static(b"newer"), PutMode::Overwrite).await.unwrap();
+    // it is already current, so nothing to do, and the newer content is intact
+    assert!(!both.reseal("m").await.unwrap());
+    assert_eq!(all(&d, "m").await, b"newer");
+}
+
+#[tokio::test]
+async fn an_unconfigured_generation_is_a_clear_error() {
+    let backing: DynStore = Arc::new(MemoryStore::new());
+    let v2 = store_with(&backing, &format!("2:{}", hexs(&K2)));
+    v2.put_bytes("o", Bytes::from_static(b"x"), PutMode::Overwrite).await.unwrap();
+    let v3 = store_with(&backing, &format!("3:{},names:{}", hexs(&[0x33; 32]), hex::encode(name_secret(&K2))));
+    let d: DynStore = Arc::new(v3);
+    let r = d.get("o", GetOptions::default()).await.unwrap().bytes().await;
+    let msg = format!("{:#}", r.unwrap_err());
+    assert!(msg.contains("generation 2") && msg.contains("not configured"), "{msg}");
+}
+
+#[tokio::test]
+async fn the_generation_in_the_header_is_authenticated() {
+    let backing: DynStore = Arc::new(MemoryStore::new());
+    let both = store_with(&backing, &format!("1:{},2:{}", hexs(&K1), hexs(&K2)));
+    let d: DynStore = Arc::new(both);
+    d.put_bytes("o", Bytes::from_static(b"payload"), PutMode::Overwrite).await.unwrap();
+    let k = only_raw_key(&backing).await;
+    let raw = backing.get_bytes(&k).await.unwrap().unwrap().1;
+    assert_eq!(&raw[24..28], &2u32.to_be_bytes());
+    let mut bad = raw.to_vec();
+    bad[27] = 1; // claim generation 1, which is configured: must still not open
+    backing.put_bytes(&k, Bytes::from(bad), PutMode::Overwrite).await.unwrap();
+    assert!(d.get("o", GetOptions::default()).await.unwrap().bytes().await.is_err());
+}
+
+#[tokio::test]
+async fn objects_written_before_generations_existed_read_as_generation_one() {
+    let backing: DynStore = Arc::new(MemoryStore::new());
+    let s: DynStore = Arc::new(store_with(&backing, &hexs(&K1)));
+    s.put_bytes("o", Bytes::from_static(b"legacy"), PutMode::Overwrite).await.unwrap();
+    let k = only_raw_key(&backing).await;
+    let mut raw = backing.get_bytes(&k).await.unwrap().unwrap().1.to_vec();
+    raw[24..28].copy_from_slice(&[0, 0, 0, 0]);
+    backing.put_bytes(&k, Bytes::from(raw), PutMode::Overwrite).await.unwrap();
+    assert_eq!(all(&s, "o").await, b"legacy");
+}
+
+#[test]
+fn key_sets_parse_and_reject_nonsense() {
+    let k = hexs(&K1);
+    assert_eq!(KeySet::parse(&k).unwrap().generations.keys().copied().collect::<Vec<_>>(), [1]);
+    assert_eq!(KeySet::parse(&format!(" 1:{k} , 7:{k} ")).unwrap().generations.keys().copied().collect::<Vec<_>>(), [1, 7]);
+    assert!(KeySet::parse(&format!("1:{k},names:{}", hex::encode([0u8; 64]))).unwrap().names.is_some());
+    for bad in [
+        "".to_string(), "zz".to_string(), "00".repeat(31), format!("0:{k}"), format!("1:{k},1:{k}"), format!("x:{k}"),
+        format!("1:{}", "00".repeat(31)), format!("1:{k},names:{}", "00".repeat(32)), format!("1:{k},oops"),
+    ] {
+        assert!(KeySet::parse(&bad).is_err(), "{bad:?} should be rejected");
+    }
+}

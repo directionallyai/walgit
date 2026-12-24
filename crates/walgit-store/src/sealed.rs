@@ -10,9 +10,10 @@
 //!   name always maps to the same object and listings stay possible), with the plaintext path of its parent as associated
 //!   data, and written as lowercase base32. The tree shape is kept, names, repository names and pack checksums are not
 //!   visible. Sizes, the number of objects and write times still are.
-//! * **Object bodies**: a 32-byte header (`WGS1`, version, 19 random bytes of nonce prefix, 8 reserved) followed by
+//! * **Object bodies**: a 32-byte header (`WGS1`, format version, 19 random bytes of nonce prefix, the key generation
+//!   that sealed it as u32, 4 reserved) followed by
 //!   64 KiB chunks, each sealed with XChaCha20-Poly1305. The nonce is `prefix || chunk index (u32 BE) || last-chunk flag`
-//!   and the associated data is the *encrypted object name*, so a chunk cannot be moved to another position, another
+//!   and the associated data is the *encrypted object name and key generation*, so a chunk cannot be moved to another position, another
 //!   object, or truncated off the end without detection. Fixed-size chunks make a plaintext byte range map to a ciphertext
 //!   byte range, which keeps range reads cheap.
 //! * **Versions** (`ETag`, generation) are the backend's own and are passed through, so compare-and-swap and conditional
@@ -22,9 +23,11 @@
 //!
 //! * Replaying an older, valid version of an object (rollback) is not detected here; it needs a counter inside the
 //!   manifest.
+//! * Names use one secret for the life of the store (see [`name_secret`]), so retiring a key generation re-protects
+//!   bodies, not names.
 //! * Signed URLs, edge redirects and server-side compose hand out or join raw bucket bytes, so they are not offered.
 
-use std::{ops::Range, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use aes_siv::{KeyInit as _, aead::generic_array::GenericArray as SivArray, siv::Aes256Siv};
 use bytes::{Bytes, BytesMut};
@@ -83,8 +86,86 @@ fn nonce(prefix: &[u8; PREFIX], index: u64, last: bool) -> Result<XNonce> {
 }
 
 struct Keys {
-    data: XChaCha20Poly1305,
+    /// One data key per generation; objects record the generation that sealed them.
+    data: BTreeMap<u32, XChaCha20Poly1305>,
+    /// Generation used for new writes (the highest configured).
+    current: u32,
     name: [u8; 64],
+}
+
+fn hkdf(master: &[u8; 32], info: &[u8], out: &mut [u8]) {
+    let hk = Hkdf::<Sha256>::new(Some(b"walgit-sealed-v1"), master);
+    #[allow(clippy::expect_used)]
+    hk.expand(info, out).expect("hkdf output length is valid");
+}
+
+/// The 64-byte secret that keys object *names*, derived from a generation's master key. Names must stay stable across
+/// key rotation (a name is looked up by recomputing it), so they use one secret for the life of the store. An operator
+/// who wants to retire the oldest master key after resealing can keep just this derived secret (`names:<128 hex>`).
+#[must_use]
+pub fn name_secret(master: &[u8; 32]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    hkdf(master, b"names", &mut out);
+    out
+}
+
+/// The set of keys a [`SealedStore`] works with.
+///
+/// Text form (what the config's environment variable holds): either 64 hex characters (a single key, generation 1), or a
+/// comma-separated list `1:<64 hex>,2:<64 hex>` of generations, optionally followed by `names:<128 hex>`. The highest
+/// generation seals new writes, every listed generation can open what it sealed. Without `names:` the name secret comes
+/// from the lowest listed generation.
+#[derive(Clone)]
+pub struct KeySet {
+    pub generations: BTreeMap<u32, [u8; 32]>,
+    pub names: Option<[u8; 64]>,
+}
+
+impl KeySet {
+    /// A single key, generation 1.
+    #[must_use]
+    pub fn single(master: [u8; 32]) -> Self {
+        KeySet { generations: BTreeMap::from([(1, master)]), names: None }
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let text = text.trim();
+        if !text.contains(':') {
+            let raw = hex::decode(text).map_err(|_| anyhow::anyhow!("a bare key must be 64 hex characters"))?;
+            let key: [u8; 32] = raw.try_into().map_err(|_| anyhow::anyhow!("a bare key must be 64 hex characters (32 bytes)"))?;
+            return Ok(Self::single(key));
+        }
+        let mut generations = BTreeMap::new();
+        let mut names = None;
+        for part in text.split(',') {
+            let (label, value) = part
+                .trim()
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("expected `<generation>:<hex>` or `names:<hex>`, got {part:?}"))?;
+            let raw = hex::decode(value.trim()).map_err(|_| anyhow::anyhow!("{label}: value is not hex"))?;
+            if label.trim() == "names" {
+                names = Some(
+                    <[u8; 64]>::try_from(raw).map_err(|_| anyhow::anyhow!("names: must be 128 hex characters (64 bytes)"))?,
+                );
+                continue;
+            }
+            let version: u32 = label
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("generation {label:?} is not a number"))?;
+            if version == 0 {
+                anyhow::bail!("generation 0 is reserved");
+            }
+            let key = <[u8; 32]>::try_from(raw).map_err(|_| anyhow::anyhow!("generation {version}: key must be 64 hex characters (32 bytes)"))?;
+            if generations.insert(version, key).is_some() {
+                anyhow::bail!("generation {version} is listed twice");
+            }
+        }
+        if generations.is_empty() {
+            anyhow::bail!("no key generation listed");
+        }
+        Ok(KeySet { generations, names })
+    }
 }
 
 /// An [`ObjectStore`] that encrypts everything before it reaches `inner`.
@@ -101,31 +182,84 @@ impl SealedStore {
     /// Never in practice: the HKDF output lengths are fixed and valid.
     #[must_use]
     pub fn new(inner: DynStore, master: &[u8; 32]) -> Self {
-        let hk = Hkdf::<Sha256>::new(Some(b"walgit-sealed-v1"), master);
-        let mut data = [0u8; 32];
-        let mut name = [0u8; 64];
+        Self::with_keys(inner, &KeySet::single(*master))
+    }
+
+    /// Several key generations: the highest seals new writes, all of them open old objects.
+    ///
+    /// # Panics
+    /// If `keys` lists no generation (a [`KeySet`] from [`KeySet::parse`] always lists one).
+    #[must_use]
+    pub fn with_keys(inner: DynStore, keys: &KeySet) -> Self {
         #[allow(clippy::expect_used)]
+        let current = *keys.generations.keys().next_back().expect("at least one generation");
+        let data = keys
+            .generations
+            .iter()
+            .map(|(v, master)| {
+                let mut k = [0u8; 32];
+                hkdf(master, b"data", &mut k);
+                (*v, XChaCha20Poly1305::new(&k.into()))
+            })
+            .collect();
+        #[allow(clippy::expect_used)]
+        let name = keys
+            .names
+            .unwrap_or_else(|| name_secret(keys.generations.values().next().expect("at least one generation")));
+        SealedStore { inner, keys: Arc::new(Keys { data, current, name }) }
+    }
+
+    /// Read the key set (see [`KeySet`]) from the environment variable `var`.
+    pub fn from_env(inner: DynStore, var: &str) -> anyhow::Result<Self> {
+        let text = std::env::var(var).map_err(|_| anyhow::anyhow!("{var} is not set"))?;
+        let keys = KeySet::parse(&text).map_err(|e| anyhow::anyhow!("{var}: {e}"))?;
+        Ok(Self::with_keys(inner, &keys))
+    }
+
+    /// The key generation that seals new writes.
+    #[must_use]
+    pub fn current_generation(&self) -> u32 {
+        self.keys.current
+    }
+
+    /// Which key generation sealed `key`, read from its header (`None` if absent). Does not decrypt anything.
+    pub async fn key_version_of(&self, key: &str) -> Result<Option<u32>> {
+        let ekey = self.enc_key(key);
+        match self
+            .inner
+            .get(&ekey, GetOptions { range: Some(0..HDR as u64), ..Default::default() })
+            .await
         {
-            hk.expand(b"data", &mut data).expect("32 bytes is a valid hkdf length");
-            hk.expand(b"names", &mut name).expect("64 bytes is a valid hkdf length");
-        }
-        SealedStore {
-            inner,
-            keys: Arc::new(Keys {
-                data: XChaCha20Poly1305::new(&data.into()),
-                name,
-            }),
+            Ok(r) => match r.bytes().await? {
+                Some((_, h)) => Ok(Some(Self::parse_header(&h)?.1)),
+                None => Ok(None),
+            },
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
-    /// Read the master key (64 hex characters) from the environment variable `var`.
-    pub fn from_env(inner: DynStore, var: &str) -> anyhow::Result<Self> {
-        let text = std::env::var(var).map_err(|_| anyhow::anyhow!("{var} is not set"))?;
-        let raw = hex::decode(text.trim()).map_err(|_| anyhow::anyhow!("{var} must be 64 hex characters"))?;
-        let key: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("{var} must be 64 hex characters (32 bytes)"))?;
-        Ok(Self::new(inner, &key))
+    /// Rewrite `key` under the current generation if an older one sealed it. Returns whether it was rewritten.
+    ///
+    /// The rewrite is a compare-and-swap against the version that was read, so a concurrent writer wins and this fails
+    /// with `PreconditionFailed` (call again). Until every object is resealed, keep the older generations configured.
+    pub async fn reseal(&self, key: &str) -> Result<bool> {
+        let Some(have) = self.key_version_of(key).await? else {
+            return Ok(false);
+        };
+        if have == self.keys.current {
+            return Ok(false);
+        }
+        let Some((meta, plain)) = self.get_bytes_for_reseal(key).await? else {
+            return Ok(false);
+        };
+        self.put(key, PutBody::Bytes(plain), PutOptions { mode: crate::PutMode::Update(meta.version), ..Default::default() })
+            .await?;
+        Ok(true)
+    }
+
+    async fn get_bytes_for_reseal(&self, key: &str) -> Result<Option<(ObjectMeta, Bytes)>> {
+        self.get(key, GetOptions::default()).await?.bytes().await
     }
 
     // ---- names -------------------------------------------------------------------------------------------------
@@ -187,54 +321,75 @@ impl SealedStore {
 
     // ---- bodies ------------------------------------------------------------------------------------------------
 
-    fn seal_chunk(&self, prefix: &[u8; PREFIX], index: u64, last: bool, aad: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    fn cipher_for(&self, generation: u32) -> Result<&XChaCha20Poly1305> {
         self.keys
             .data
-            .encrypt(&nonce(prefix, index, last)?, Payload { msg: plain, aad: aad.as_bytes() })
+            .get(&generation)
+            .ok_or_else(|| StoreError::Other(anyhow::anyhow!("object was sealed with key generation {generation}, which is not configured")))
+    }
+
+    /// What every chunk of an object is bound to: its encrypted name and the key generation.
+    fn aad(ekey: &str, generation: u32) -> Vec<u8> {
+        let mut a = Vec::with_capacity(ekey.len() + 5);
+        a.extend_from_slice(ekey.as_bytes());
+        a.push(0);
+        a.extend_from_slice(&generation.to_be_bytes());
+        a
+    }
+
+    fn seal_chunk(&self, generation: u32, prefix: &[u8; PREFIX], index: u64, last: bool, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        self.cipher_for(generation)?
+            .encrypt(&nonce(prefix, index, last)?, Payload { msg: plain, aad })
             .map_err(|_| StoreError::Other(anyhow::anyhow!("sealing a chunk failed")))
     }
 
-    fn open_chunk(&self, prefix: &[u8; PREFIX], index: u64, last: bool, aad: &str, cipher: &[u8]) -> Result<Vec<u8>> {
-        self.keys
-            .data
-            .decrypt(&nonce(prefix, index, last)?, Payload { msg: cipher, aad: aad.as_bytes() })
+    fn open_chunk(&self, generation: u32, prefix: &[u8; PREFIX], index: u64, last: bool, aad: &[u8], cipher: &[u8]) -> Result<Vec<u8>> {
+        self.cipher_for(generation)?
+            .decrypt(&nonce(prefix, index, last)?, Payload { msg: cipher, aad })
             .map_err(|_| corrupt("a chunk did not authenticate"))
     }
 
-    fn header(prefix: &[u8; PREFIX]) -> [u8; HDR] {
+    /// `WGS1 | format version | 19-byte nonce prefix | key generation (u32 BE) | 4 reserved`.
+    fn header(prefix: &[u8; PREFIX], generation: u32) -> [u8; HDR] {
         let mut h = [0u8; HDR];
         h[..4].copy_from_slice(MAGIC);
         h[4] = VERSION;
         h[5..5 + PREFIX].copy_from_slice(prefix);
+        h[24..28].copy_from_slice(&generation.to_be_bytes());
         h
     }
 
-    fn parse_header(h: &[u8]) -> Result<[u8; PREFIX]> {
+    fn parse_header(h: &[u8]) -> Result<([u8; PREFIX], u32)> {
         if h.len() < HDR || &h[..4] != MAGIC || h[4] != VERSION {
             return Err(corrupt("bad header"));
         }
         let mut prefix = [0u8; PREFIX];
         prefix.copy_from_slice(&h[5..5 + PREFIX]);
-        Ok(prefix)
+        let generation = u32::from_be_bytes([h[24], h[25], h[26], h[27]]);
+        // objects written before generations existed carry zeros here: they were sealed with generation 1
+        Ok((prefix, if generation == 0 { 1 } else { generation }))
     }
 
-    fn seal_bytes(&self, aad: &str, plain: &[u8]) -> Result<Bytes> {
+    fn seal_bytes(&self, ekey: &str, plain: &[u8]) -> Result<Bytes> {
+        let generation = self.keys.current;
+        let aad = Self::aad(ekey, generation);
         let prefix: [u8; PREFIX] = rand::random();
         let n = n_chunks(plain.len() as u64);
         let mut out = Vec::with_capacity(usize::try_from(sealed_len(plain.len() as u64)).unwrap_or(0));
-        out.extend_from_slice(&Self::header(&prefix));
+        out.extend_from_slice(&Self::header(&prefix, generation));
         for i in 0..n {
             let start = usize::try_from(i).unwrap_or(0) * CHUNK;
             let end = (start + CHUNK).min(plain.len());
-            out.extend_from_slice(&self.seal_chunk(&prefix, i, i == n - 1, aad, &plain[start..end])?);
+            out.extend_from_slice(&self.seal_chunk(generation, &prefix, i, i == n - 1, &aad, &plain[start..end])?);
         }
         Ok(Bytes::from(out))
     }
 
-    fn seal_stream(&self, aad: String, len: u64, inner: ByteStream) -> ByteStream {
+    fn seal_stream(&self, ekey: &str, len: u64, inner: ByteStream) -> ByteStream {
         struct St {
             me: SealedStore,
-            aad: String,
+            generation: u32,
+            aad: Vec<u8>,
             inner: ByteStream,
             buf: BytesMut,
             prefix: [u8; PREFIX],
@@ -244,9 +399,11 @@ impl SealedStore {
             len: u64,
             done: bool,
         }
+        let generation = self.keys.current;
         let st = St {
             me: self.clone(),
-            aad,
+            generation,
+            aad: Self::aad(ekey, generation),
             inner,
             buf: BytesMut::new(),
             prefix: rand::random(),
@@ -262,7 +419,7 @@ impl SealedStore {
             }
             if !st.header_sent {
                 st.header_sent = true;
-                return Some((Ok(Bytes::copy_from_slice(&Self::header(&st.prefix))), st));
+                return Some((Ok(Bytes::copy_from_slice(&Self::header(&st.prefix, st.generation))), st));
             }
             let target = usize::try_from((CHUNK as u64).min(st.len - st.consumed)).unwrap_or(CHUNK);
             while st.buf.len() < target {
@@ -280,7 +437,7 @@ impl SealedStore {
             }
             let chunk = st.buf.split_to(target);
             let last = st.consumed + target as u64 == st.len;
-            let sealed = st.me.seal_chunk(&st.prefix, st.index, last, &st.aad, &chunk);
+            let sealed = st.me.seal_chunk(st.generation, &st.prefix, st.index, last, &st.aad, &chunk);
             st.index += 1;
             st.consumed += target as u64;
             if last {
@@ -293,10 +450,12 @@ impl SealedStore {
         }))
     }
 
-    fn open_stream(&self, aad: String, cipher_size: u64, inner: ByteStream) -> ByteStream {
+    fn open_stream(&self, ekey: String, cipher_size: u64, inner: ByteStream) -> ByteStream {
         struct St {
             me: SealedStore,
-            aad: String,
+            ekey: String,
+            generation: u32,
+            aad: Vec<u8>,
             inner: ByteStream,
             buf: BytesMut,
             prefix: Option<[u8; PREFIX]>,
@@ -306,7 +465,7 @@ impl SealedStore {
             done: bool,
         }
         let n = plain_len(cipher_size).map_or(0, n_chunks);
-        let st = St { me: self.clone(), aad, inner, buf: BytesMut::new(), prefix: None, index: 0, n, cipher_size, done: false };
+        let st = St { me: self.clone(), ekey, generation: 0, aad: Vec::new(), inner, buf: BytesMut::new(), prefix: None, index: 0, n, cipher_size, done: false };
         Box::pin(stream::unfold(st, |mut st| async move {
             if st.done || st.index >= st.n {
                 return None;
@@ -329,7 +488,11 @@ impl SealedStore {
                 }
                 .await;
                 match r {
-                    Ok(p) => st.prefix = Some(p),
+                    Ok((p, generation)) => {
+                        st.prefix = Some(p);
+                        st.generation = generation;
+                        st.aad = Self::aad(&st.ekey, generation);
+                    }
                     Err(e) => {
                         st.done = true;
                         return Some((Err(e), st));
@@ -346,7 +509,7 @@ impl SealedStore {
                 fill(&mut st, want).await?;
                 let c = st.buf.split_to(want);
                 let prefix = st.prefix.ok_or_else(|| corrupt("no header"))?;
-                st.me.open_chunk(&prefix, st.index, last, &st.aad, &c)
+                st.me.open_chunk(st.generation, &prefix, st.index, last, &st.aad, &c)
             }
             .await;
             st.index += 1;
@@ -399,7 +562,8 @@ impl SealedStore {
                 .ok_or_else(|| corrupt("header vanished"))?;
             (h.1, raw)
         };
-        let prefix = Self::parse_header(&header)?;
+        let (prefix, generation) = Self::parse_header(&header)?;
+        let aad = Self::aad(ekey, generation);
         let n = n_chunks(total);
         let last_chunk = end.div_ceil(CHUNK as u64).min(n);
         let mut plain = Vec::with_capacity(usize::try_from((last_chunk - c0) * CHUNK as u64).unwrap_or(0));
@@ -412,7 +576,7 @@ impl SealedStore {
                 CHUNK + TAG
             };
             let c = data.get(at..at + len).ok_or_else(|| corrupt("range response too short"))?;
-            plain.extend_from_slice(&self.open_chunk(&prefix, i, is_last, ekey, c)?);
+            plain.extend_from_slice(&self.open_chunk(generation, &prefix, i, is_last, &aad, c)?);
             at += len;
         }
         let skip = usize::try_from(start - c0 * CHUNK as u64).map_err(StoreError::other)?;
@@ -459,7 +623,7 @@ impl ObjectStore for SealedStore {
             PutBody::Bytes(b) => (b.len() as u64, PutBody::Bytes(self.seal_bytes(&ekey, &b)?)),
             PutBody::Stream { len, stream } => (
                 len,
-                PutBody::Stream { len: sealed_len(len), stream: self.seal_stream(ekey.clone(), len, stream) },
+                PutBody::Stream { len: sealed_len(len), stream: self.seal_stream(&ekey, len, stream) },
             ),
             PutBody::File(path) => {
                 let len = tokio::fs::metadata(&path).await.map_err(StoreError::other)?.len();
@@ -467,7 +631,7 @@ impl ObjectStore for SealedStore {
                     len,
                     PutBody::Stream {
                         len: sealed_len(len),
-                        stream: self.seal_stream(ekey.clone(), len, util::file_stream(path, None, 1 << 20)),
+                        stream: self.seal_stream(&ekey, len, util::file_stream(path, None, 1 << 20)),
                     },
                 )
             }
